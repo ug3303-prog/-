@@ -388,7 +388,9 @@ class App(tk.Tk):
                 strength = None
                 if mst == "OPEN" and not sc0["blocks"] and sc0["total"] >= th["관심"] - 10 and not self.stop_event.is_set():
                     strength = D._safe(D.fetch_strength, st["code"], None)
-                sc = D.finalize_grade(D.calc_score_v15(h, rt, inv, momentum, strength, fil, sec_avg.get(st["sector"])), th)
+                mk_chg = (mgate.get("day_chg") or {}).get(st.get("market"))      # 종목이 속한 시장의 지수 등락률
+                sc = D.finalize_grade(D.calc_score_v15(h, rt, inv, momentum, strength, fil,
+                                                       sec_avg.get(st["sector"]), mk_chg), th)
                 price = rt["price"]
                 plan = D.trade_plan(price, h, p["stop"], rt.get("today_low"))
                 results.append({

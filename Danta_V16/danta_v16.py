@@ -145,6 +145,7 @@ RUNUP20_BLOCK      = 40.0   # 20거래일 저점 대비 +40%↑: 차단 (급등 
 INDEX_DAY_BLOCK    = -1.5   # 지수 ETF 당일 -1.5%↓: 신규 진입 중단
 BLOCK_ENTRY_ON_INDEX_DOWN = True   # 코스피·코스닥 ETF 둘 다 20일선 아래면 신규 진입 중단
 STOP_CAP_PCT       = DEFAULT_STOP_PCT   # 손절 상한(%) — GUI가 덮어씀. ATR이 이보다 크면 손절이 잡음에 걸린다
+MARKET_CREDIT_CAP  = 5.0    # v17.6: 당일 추격 판정에서 빼주는 지수 상승분 상한(%p). 지수가 내린 날은 빼주지 않는다
 ATR_HARD_MULT      = 2.0    # v17.5: ATR이 손절상한의 2배(기본 10%)를 넘을 때만 진입 불가. 그 사이는 수량 축소로 대응
 CORR_LIMIT         = 0.70   # 포트폴리오 내 20일 일간수익률 상관 상한 (같은 테마 중복 방지)
 PROG_BIG_EOK       = 5.0    # 프로그램 '대량' 기준: 순매수 금액 5억원 (주식 수 기준은 주가에 따라 왜곡)
@@ -928,7 +929,7 @@ def assess_regime(collected: list, mst: str) -> dict:
 
 def assess_market_gate() -> dict:
     """지수 ETF(코스피200·코스닥150)의 20일선 위치로 시장 전체 위험 판정."""
-    above, details, checked, day_chgs = 0, [], 0, []
+    above, details, checked, day_chgs, by_market = 0, [], 0, [], {}
     for label, code in MARKET_INDEX_ETF:
         try:
             daily = fetch_daily(code)
@@ -942,6 +943,7 @@ def assess_market_gate() -> dict:
         above += 1 if up else 0
         chg = (closes[0] / closes[1] - 1) * 100
         day_chgs.append(chg)
+        by_market["KOSDAQ" if "코스닥" in label else "KOSPI"] = round(chg, 2)
         details.append(f"{label} {'20일선 위▲' if up else '20일선 아래▼'} {chg:+.1f}%")
     if checked == 0:
         return {"above": None, "extra": 0, "block": False, "label": "⚪지수 확인불가",
@@ -964,7 +966,7 @@ def assess_market_gate() -> dict:
     if why_block:
         desc += f"  ⛔ 신규 진입 중단 ({why_block})"
     return {"above": above, "extra": extra, "label": tag, "desc": desc,
-            "block": bool(why_block), "block_reason": why_block}
+            "block": bool(why_block), "block_reason": why_block, "day_chg": by_market}
 
 
 def daily_returns(hist: list, n: int = 20) -> list:
@@ -1062,7 +1064,9 @@ def scan_breakdown(results: list) -> str:
 #  · VWAP(당일 평균 매수가) 아래 -8점, 선도매수는 VWAP 위 + 거래량 1.5배↑ 필수
 def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = False,
                    strength: Optional[float] = None, filings: Optional[list] = None,
-                   sector_avg: Optional[float] = None) -> dict:
+                   sector_avg: Optional[float] = None, market_chg: Optional[float] = None) -> dict:
+    """market_chg: 종목이 속한 시장 지수(ETF)의 당일 등락률(%). v17.6 — '당일 +5%/+7% 추격' 감점·탈락을
+    지수 대비 초과분으로 본다(지수 +5% 날의 +6%는 추격이 아니라 시장 따라간 것). 당일 +15% 차단·갭업 차단은 원래 값 그대로."""
     signals, warnings, blocks = [], [], []
     bd = {}
     now = _now()
@@ -1226,13 +1230,16 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
 
     # ── ⑥ 과열·위험 페널티 (v14 유지 + VWAP·경고종목) ──
     s6 = 0
+    credit = min(max(market_chg or 0.0, 0.0), MARKET_CREDIT_CAP)
+    chg_x = change_rate - credit                     # 지수 대비 초과 상승률
+    vs = f" (지수 {market_chg:+.1f}% 대비 {chg_x:+.1f}%p)" if credit > 0 else ""
     if   rate_5d >= 0.25 and vol_accel >= 2.0: s6 -= 25; warnings.append("5일+25%+거래량2배 — 극도 과열 🔴")
     elif rate_5d >= 0.20:                       s6 -= 15; warnings.append(f"5일 {rate_5d*100:.0f}% 과열")
     elif rate_5d >= 0.15:                       s6 -= 8
-    if   change_rate >= HOT_INTRADAY_WARN:      s6 -= 15; warnings.append(f"당일 {change_rate:.1f}% 급등 — 고점 추격 위험")
-    elif change_rate >= HOT_INTRADAY_CAUTION:   s6 -= 7;  warnings.append(f"당일 {change_rate:.1f}% 상승 — 진입가 불리")
-    elif change_rate > 5:                       s6 -= 10; warnings.append(f"당일 이미 +{change_rate:.1f}% — 뒤늦은 진입")
-    elif change_rate > 3:                       s6 -= 5
+    if   chg_x >= HOT_INTRADAY_WARN:      s6 -= 15; warnings.append(f"당일 {change_rate:.1f}% 급등{vs} — 고점 추격 위험")
+    elif chg_x >= HOT_INTRADAY_CAUTION:   s6 -= 7;  warnings.append(f"당일 {change_rate:.1f}% 상승{vs} — 진입가 불리")
+    elif chg_x > 5:                       s6 -= 10; warnings.append(f"당일 이미 +{change_rate:.1f}%{vs} — 뒤늦은 진입")
+    elif chg_x > 3:                       s6 -= 5
     if disparity >= DISPARITY_WARN:
         s6 -= 10; warnings.append(f"20일선 이격 +{disparity:.0f}% — 이미 달린 종목")
     if atr_pct and STOP_CAP_PCT < atr_pct <= STOP_CAP_PCT * ATR_HARD_MULT:
@@ -1271,6 +1278,7 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
         "ma20": round(ma20) if ma20 else None, "ma60": round(ma60) if ma60 else None,
         "pullback": round(pullback, 1), "vwap": vwap, "bullish_today": bullish_today, "bull_streak": bull,
         "disparity": round(disparity, 1), "runup20": round(runup20, 1),
+        "chg_excess": round(chg_x, 2), "market_chg": market_chg,
         "atr_pct": round(atr_pct, 2) if atr_pct else None, "rets20": daily_returns(hist),
     })
     return finalize_grade(base, GRADE)
@@ -1286,8 +1294,10 @@ def lead_disqualifiers(sc: dict) -> list:
         why.append("오늘 음봉")
     if any("VWAP" in w for w in sc["warnings"]):
         why.append("VWAP 아래")
-    if (sc.get("change_rate") or 0) >= HOT_INTRADAY_CAUTION:
-        why.append(f"당일 +{sc['change_rate']:.1f}% (7%↑ 추격)")
+    cx = sc.get("chg_excess") if sc.get("chg_excess") is not None else (sc.get("change_rate") or 0)
+    if cx >= HOT_INTRADAY_CAUTION:
+        why.append(f"당일 +{sc['change_rate']:.1f}% (7%↑ 추격)" if cx == (sc.get("change_rate") or 0) else
+                   f"당일 +{sc['change_rate']:.1f}% (지수 대비 +{cx:.1f}%p, 7%p↑ 추격)")
     if (sc.get("rate_5d") or 0) >= 20:
         why.append(f"5일 +{sc['rate_5d']:.0f}% 과열")
     if (sc.get("bull_streak") or 0) >= 4:
@@ -2488,6 +2498,21 @@ def selftest() -> int:
     check(f"J 지수 ETF 둘 다 20일선 아래 → 신규 진입 중단: {g['desc'][:60]}", g["block"] is True)
     check("J 점심 소강·개장 30분·장외는 진입 창 아님",
           not entry_window_ok("⏸소강구간") and not entry_window_ok("❌진입금지") and entry_window_ok("✅최적단타"))
+
+    sc_a = finalize_grade(calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
+                                         inv, False, 150, [], 1.2), GRADE)
+    sc_b = finalize_grade(calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
+                                         inv, False, 150, [], 1.2, 5.4), GRADE)
+    sc_c = finalize_grade(calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
+                                         inv, False, 150, [], 1.2, -2.0), GRADE)
+    check(f"J 당일 +9%: 지수 정보 없음/지수 -2% → 추격 탈락, 지수 +5.4% → 초과 {sc_b.get('chg_excess')}%p라 탈락 아님",
+          any("추격" in w for w in sc_a["lead_block"]) and any("추격" in w for w in sc_c["lead_block"])
+          and not any("추격" in w for w in sc_b["lead_block"]) and sc_b["bd"]["⑥과열페널티"] > sc_a["bd"]["⑥과열페널티"])
+    sc_d = calc_score_v15(hist, dict(good, price=15500, change_rate=15.7, today_high=15550, vwap=15000), inv, False, 150, [], 1.2, 5.4)
+    check("J 지수가 올라도 당일 +15% 차단은 원래 값 그대로", any("추격 금지" in b for b in sc_d["blocks"]))
+    check("J 지수 +9% 날도 빼주는 폭은 5%p까지",
+          calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
+                         inv, False, 150, [], 1.2, 9.0)["chg_excess"] == 3.96)
 
     # K. v17.1 야간선물: 마스터 파싱(근월물 우선·스프레드/미니/옵션 제외) · 하락 부호 보정
     fm = "1|101W03|KR4101W30002|F 202703|0|0|2|2001|KOSPI200\n1|101VC|KR4101VC0005|F 202612|0|0|1|2001|KOSPI200\n" \
