@@ -145,6 +145,7 @@ RUNUP20_BLOCK      = 40.0   # 20거래일 저점 대비 +40%↑: 차단 (급등 
 INDEX_DAY_BLOCK    = -1.5   # 지수 ETF 당일 -1.5%↓: 신규 진입 중단
 BLOCK_ENTRY_ON_INDEX_DOWN = True   # 코스피·코스닥 ETF 둘 다 20일선 아래면 신규 진입 중단
 STOP_CAP_PCT       = DEFAULT_STOP_PCT   # 손절 상한(%) — GUI가 덮어씀. ATR이 이보다 크면 손절이 잡음에 걸린다
+ATR_HARD_MULT      = 2.0    # v17.5: ATR이 손절상한의 2배(기본 10%)를 넘을 때만 진입 불가. 그 사이는 수량 축소로 대응
 CORR_LIMIT         = 0.70   # 포트폴리오 내 20일 일간수익률 상관 상한 (같은 테마 중복 방지)
 PROG_BIG_EOK       = 5.0    # 프로그램 '대량' 기준: 순매수 금액 5억원 (주식 수 기준은 주가에 따라 왜곡)
 
@@ -1234,6 +1235,8 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
     elif change_rate > 3:                       s6 -= 5
     if disparity >= DISPARITY_WARN:
         s6 -= 10; warnings.append(f"20일선 이격 +{disparity:.0f}% — 이미 달린 종목")
+    if atr_pct and STOP_CAP_PCT < atr_pct <= STOP_CAP_PCT * ATR_HARD_MULT:
+        warnings.append(f"변동성 큼 (하루 {atr_pct:.1f}% > 손절상한 {STOP_CAP_PCT:.0f}%) — 수량 축소, 손절 잦을 수 있음")
     rng = t_high - t_low
     if rng > 0 and rng / prev_close > 0.03 and (t_high - max(price, t_open)) / rng > 0.5:
         s6 -= 8; warnings.append("윗꼬리 긺 — 매도 압력")
@@ -1295,8 +1298,11 @@ def lead_disqualifiers(sc: dict) -> list:
         why.append("프로그램 대량 순매도")
     if any(w.startswith("20일선 이격") for w in sc["warnings"]):
         why.append("20일선 이격 과다")
-    if sc.get("atr_pct") and sc["atr_pct"] > STOP_CAP_PCT:
-        why.append(f"변동성 과다 (하루 변동폭 {sc['atr_pct']:.1f}% > 손절상한 {STOP_CAP_PCT:.0f}%)")
+    # v17.5: 'ATR > 손절상한'이면 무조건 탈락시키던 규칙 완화. 11/27 상승장에서 후보 12개의 ATR이
+    #        전부 6.2~12.1%라 이 규칙 하나로 추천이 영영 안 나오는 구조였다. 상한의 2배를 넘는 경우만 탈락,
+    #        그 사이는 size_position이 수량을 줄여(손절상한/ATR 비율) 대응한다.
+    if sc.get("atr_pct") and sc["atr_pct"] > STOP_CAP_PCT * ATR_HARD_MULT:
+        why.append(f"변동성 과다 (하루 변동폭 {sc['atr_pct']:.1f}% > 손절상한의 {ATR_HARD_MULT:.0f}배)")
     if any(w.startswith("윗꼬리") for w in sc["warnings"]):
         why.append("윗꼬리")
     if any(w.startswith("섹터 약세") for w in sc["warnings"]):
@@ -1491,6 +1497,11 @@ def size_position(r: dict, capital: float, max_pos: int, stop_pct: float, profit
     by_alloc = int((capital / max(1, max_pos)) // price)
     by_risk = int((capital * risk_pct / 100) // per_share_risk)
     shares = min(by_alloc, by_risk)
+    limit = "위험한도" if by_risk < by_alloc else "배분한도"
+    atr_pct = plan.get("atr_pct")
+    if atr_pct and atr_pct > STOP_CAP_PCT:           # 손절폭보다 하루 변동이 큰 종목: 그 비율만큼 수량 축소
+        shares = int(shares * STOP_CAP_PCT / atr_pct)
+        limit = "변동성축소"
     if shares <= 0:
         return None
     invested = shares * price
@@ -1499,7 +1510,7 @@ def size_position(r: dict, capital: float, max_pos: int, stop_pct: float, profit
             "stop_pct": round((price - stop_price) / price * 100, 2),
             "target_pct": round((tgt_price / price - 1) * 100, 2),
             "atr_pct": plan.get("atr_pct"), "basis": plan.get("basis", "고정%"),
-            "limit": "위험한도" if by_risk < by_alloc else "배분한도"}
+            "limit": limit}
 
 
 def recommend_portfolio(results: list, ws_pool, capital: float, max_pos: int,
@@ -2448,7 +2459,16 @@ def selftest() -> int:
     for d in wild:
         d["high"], d["low"] = int(d["close"] * 1.045), int(d["close"] * 0.955)      # 하루 변동폭 9%
     sc = finalize_grade(calc_score_v15(wild, good, inv, False, 125, [], 1.2), GRADE)
-    check(f"J ATR {sc.get('atr_pct')}% > 손절상한 → 진입 등급 불가: {sc['grade']}",
+    check(f"J ATR {sc.get('atr_pct')}% (상한~2배 사이) → 탈락 아님, 경고만: {sc['grade']}",
+          sc["grade"] in ("🚀선도매수", "⬆매수대기") and any(w.startswith("변동성 큼") for w in sc["warnings"]))
+    p_n = size_position({"price": 10000, "plan": {"stop": 9500, "target": 11000, "atr_pct": 4.0}}, 9_000_000, 3, 5, 10)
+    p_w = size_position({"price": 10000, "plan": {"stop": 9500, "target": 11000, "atr_pct": 8.0}}, 9_000_000, 3, 5, 10)
+    check(f"J ATR 8%(상한 5%) → 수량 5/8로 축소: {p_n['shares']} → {p_w['shares']} ({p_w['limit']})",
+          p_w["shares"] == int(p_n["shares"] * 5 / 8) and p_w["limit"] == "변동성축소")
+    for d in wild:
+        d["high"], d["low"] = int(d["close"] * 1.065), int(d["close"] * 0.935)      # 하루 변동폭 13%
+    sc = finalize_grade(calc_score_v15(wild, good, inv, False, 125, [], 1.2), GRADE)
+    check(f"J ATR {sc.get('atr_pct')}% > 손절상한 2배 → 진입 등급 불가: {sc['grade']}",
           sc["grade"] == "👀관심" and any("변동성" in w for w in sc["lead_block"]))
     sc = calc_score_v15(hist, dict(good, _pgtr_ntby=-60000), inv, False, 125, [], 1.2)
     check("J 프로그램 -6만주(8억원) → 금액 기준 대량 순매도", any("대량 순매도" in w for w in sc["warnings"]))
