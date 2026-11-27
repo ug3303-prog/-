@@ -120,7 +120,9 @@ def build_universe_daejang(mcap_min, mcap_max, min_amount, top_n, log=print):
 # ══════════════════════════════════════════════════════════════════
 # 스윙 스코어 — 정배열·눌림목·수급·반등·상대강도 (합계 100)
 # ══════════════════════════════════════════════════════════════════
-def score_swing(daily, rt, inv, strength=None, filings=None, sector_avg=None):
+def score_swing(daily, rt, inv, strength=None, filings=None, sector_avg=None, market_chg=None):
+    # market_chg: 종목이 속한 시장 지수(ETF)의 당일 등락률(%). v1.2 — 당일 과열(+6% 선도 제외, +8% 차단)을
+    # 지수 대비 초과분으로 판정. 빼주는 폭은 D.MARKET_CREDIT_CAP(5%p)까지, 지수가 내린 날은 빼지 않는다.
     signals, warnings, blocks = [], [], []
     bd = {}
     today = datetime.now().strftime("%Y%m%d")
@@ -193,8 +195,12 @@ def score_swing(daily, rt, inv, strength=None, filings=None, sector_avg=None):
         blocks.append(D.BLOCK_WARN_CODES[rt["warn_code"]])
     if filings:
         blocks.append("악재공시 " + filings[0])
-    if change_rate >= HOT_INTRADAY_BLOCK:
-        blocks.append(f"당일 +{change_rate:.1f}% 급등 — 추격 금지")
+    credit = min(max(market_chg or 0.0, 0.0), D.MARKET_CREDIT_CAP)
+    chg_x = change_rate - credit
+    vs = f" (지수 {market_chg:+.1f}% 대비 +{chg_x:.1f}%p)" if credit > 0 else ""
+    base["chg_excess"] = round(chg_x, 2)
+    if chg_x >= HOT_INTRADAY_BLOCK:
+        blocks.append(f"당일 +{change_rate:.1f}% 급등{vs} — 추격 금지")
     if rate_5d <= DROP_5D_BLOCK:
         blocks.append(f"5일 {rate_5d:.1f}% 급락 — 스윙 부적합")
     if pullback <= DROP_FROMHI_BLOCK:
@@ -320,8 +326,10 @@ def lead_disqualifiers(sc):
         why.append("수급 부진")
     if sc.get("_bear_today"):
         why.append("오늘 음봉/하락")
-    if (sc.get("change_rate") or 0) >= HOT_LEAD_CAUTION:
-        why.append(f"당일 +{sc['change_rate']:.1f}% 과열권")
+    cx = sc.get("chg_excess") if sc.get("chg_excess") is not None else (sc.get("change_rate") or 0)
+    if cx >= HOT_LEAD_CAUTION:
+        why.append(f"당일 +{sc['change_rate']:.1f}% 과열권" if cx == (sc.get("change_rate") or 0) else
+                   f"당일 +{sc['change_rate']:.1f}% (지수 대비 +{cx:.1f}%p) 과열권")
     return why
 
 
@@ -395,11 +403,12 @@ def run_scan(p, log=print, progress=None, should_stop=None, write_excel=True):
     for st, hist, rt, inv, fil in collected:
         if should_stop and should_stop():
             break
-        pre = score_swing(hist, rt, inv, None, fil, sec_avg.get(st["sector"]))
+        mk_chg = (mgate.get("day_chg") or {}).get(st.get("market"))
+        pre = score_swing(hist, rt, inv, None, fil, sec_avg.get(st["sector"]), mk_chg)
         strength = None
         if mst == "OPEN" and not pre["blocks"] and pre["total"] >= th["👀관심"] - 8:
             strength = D._safe(D.fetch_strength, st["code"], None)
-        sc = score_swing(hist, rt, inv, strength, fil, sec_avg.get(st["sector"]))
+        sc = score_swing(hist, rt, inv, strength, fil, sec_avg.get(st["sector"]), mk_chg)
         price = rt["price"]
         plan = D.trade_plan(price, [d for d in hist if d["date"] < today], p["stop"], rt.get("today_low"))
         sc = finalize(sc, th)
