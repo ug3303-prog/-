@@ -114,6 +114,7 @@ class App(tk.Tk):
         self.results, self.portfolio, self.regime = [], [], {}
         self.repeat_job = None
         self._fut_alarm_day = None                      # 08:50 야간선물 알람을 오늘 울렸는지
+        self._review_day = None                         # 추천 자동 채점을 오늘 돌렸는지
         self.settings = self._load_settings()
 
         self._build_keys()
@@ -122,6 +123,7 @@ class App(tk.Tk):
         self._build_tables()
         self._build_log()
         self._load_keys_into_form()
+        self._show_track(D.track_record(RECORD_XLSX))   # 지난 추천이 실제로 어땠는지 — 항상 화면에
         self.after(100, self._poll)
         self.after(1000, self._tick_clock)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -205,6 +207,11 @@ class App(tk.Tk):
         self.v_regime = tk.StringVar(value="시장 레짐: -")
         ttk.Label(g, textvariable=self.v_clock, font=FONT_B).pack(side="left")
         ttk.Label(g, textvariable=self.v_regime, font=FONT_B, foreground="#1B3A5C").pack(side="left", padx=20)
+        t = ttk.Frame(self)
+        t.pack(fill="x", padx=8)
+        self.v_track = tk.StringVar(value="📊 추천 성적: 기록 없음 — 검증 안 됨. 실매수 근거로 쓰지 말 것")
+        self.lbl_track = tk.Label(t, textvariable=self.v_track, font=FONT_B, fg="#B00020", anchor="w")
+        self.lbl_track.pack(side="left")
 
     def _make_tree(self, parent, cols):
         frame = ttk.Frame(parent)
@@ -437,6 +444,14 @@ class App(tk.Tk):
 
             if p and self.v_excel.get():
                 self._write_excel(p["book"], results, portfolio, regime, p)
+                if self._review_day != datetime.now().date():       # 하루 한 번: 지난 추천을 일봉으로 자동 채점
+                    self._review_day = datetime.now().date()
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            D.run_review(p["book"])
+                    except Exception as e:
+                        q.put(("log", f"  (자동 채점 건너뜀: {e})\n"))
+                q.put(("track", D.track_record(p["book"])))
         except D.KISError as e:
             q.put(("error", f"KIS 연결 실패: {e}\n\n키와 실전/모의 설정을 확인해줘."))
         except Exception:
@@ -548,6 +563,14 @@ class App(tk.Tk):
                 print(f"  ❌ 종목 마스터 다운로드 실패: {e} (순위 종목만으로 스캔됨)")
             print(f"  DART: {'연결됨' if D._DART else '키 없음 (공시 차단 꺼짐)'}")
         self._run_engine("연결 점검", job)
+
+    def _show_track(self, tr, log=False):
+        if not tr:
+            return
+        self.v_track.set(tr["text"])
+        self.lbl_track.configure(fg="#1f7a33" if tr.get("ok") else "#B00020")
+        if log:
+            self.log("  " + tr["text"] + "\n")
 
     def check_night_futures(self, manual=False):
         """코스피200 야간선물 마감값 조회 → 로그 + 소리 + 팝업. 스캔 중에도 따로 돈다."""
@@ -753,6 +776,8 @@ class App(tk.Tk):
                 elif kind == "error":
                     self.log("\n[오류] " + val + "\n")
                     messagebox.showerror("오류", val[-800:])
+                elif kind == "track":
+                    self._show_track(val, log=True)
                 elif kind == "alarm":
                     self.log("  🔔 " + val["text"].replace("\n", "\n     ") + "\n")
                     for e in (val.get("errors") or [])[:10]:

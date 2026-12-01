@@ -145,7 +145,12 @@ RUNUP20_BLOCK      = 40.0   # 20거래일 저점 대비 +40%↑: 차단 (급등 
 INDEX_DAY_BLOCK    = -1.5   # 지수 ETF 당일 -1.5%↓: 신규 진입 중단
 BLOCK_ENTRY_ON_INDEX_DOWN = True   # 코스피·코스닥 ETF 둘 다 20일선 아래면 신규 진입 중단
 STOP_CAP_PCT       = DEFAULT_STOP_PCT   # 손절 상한(%) — GUI가 덮어씀. ATR이 이보다 크면 손절이 잡음에 걸린다
-MARKET_CREDIT_CAP  = 5.0    # v17.6: 당일 추격 판정에서 빼주는 지수 상승분 상한(%p). 지수가 내린 날은 빼주지 않는다
+# v17.8: 0으로 되돌림. v17.6(지수 상승분 최대 5%p 차감) 이후 나온 선도매수 2건이 둘 다 '며칠 오른 뒤 당일 고점권'
+#        추천이었고(11/30 DB 당일 +7.5%에서 추천, 12/1 대한해운 +5.4%·당일 고가 2,165 바로 아래 2,155에서 추천),
+#        차감이 없었으면 DB는 '7%↑ 추격'으로 탈락, 대한해운은 -10점이었다. 다시 올리려면 자동 채점으로 근거부터 확인.
+MARKET_CREDIT_CAP  = 0.0
+RUN3_DISQ          = 10.0   # v17.8: 최근 3거래일(오늘 포함) 누적 +10%↑ 이면 진입 등급 불가 — 이미 오른 뒤의 추격
+MIN_REVIEW_N       = 20     # 자동 채점 확정 건수가 이보다 적으면 '검증 안 됨'으로 표시
 ATR_HARD_MULT      = 2.0    # v17.5: ATR이 손절상한의 2배(기본 10%)를 넘을 때만 진입 불가. 그 사이는 수량 축소로 대응
 CORR_LIMIT         = 0.70   # 포트폴리오 내 20일 일간수익률 상관 상한 (같은 테마 중복 방지)
 PROG_BIG_EOK       = 5.0    # 프로그램 '대량' 기준: 순매수 금액 5억원 (주식 수 기준은 주가에 따라 왜곡)
@@ -1110,6 +1115,8 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
     gap_rate = (t_open - prev_close) / prev_close
     d5_close = closes[4] if len(closes) >= 5 else closes[-1]
     rate_5d = (price - d5_close) / d5_close
+    d3_base = closes[2] if len(closes) >= 3 else closes[-1]        # 3거래일 전 종가 (오늘 포함 3일 누적)
+    run3 = (price / d3_base - 1) * 100
     hi5 = max(d["high"] for d in hist[:5]); lo5 = min(d["low"] for d in hist[:5])
     range_pos_open = (t_open - lo5) / (hi5 - lo5) if hi5 > lo5 else 0.5
     pullback = (price / hi5 - 1) * 100             # 5일 고점 대비 (%)
@@ -1242,6 +1249,8 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
     elif chg_x > 3:                       s6 -= 5
     if disparity >= DISPARITY_WARN:
         s6 -= 10; warnings.append(f"20일선 이격 +{disparity:.0f}% — 이미 달린 종목")
+    if run3 >= RUN3_DISQ:
+        s6 -= 8; warnings.append(f"3일 누적 +{run3:.0f}% — 이미 오른 뒤 (추격)")
     if atr_pct and STOP_CAP_PCT < atr_pct <= STOP_CAP_PCT * ATR_HARD_MULT:
         warnings.append(f"변동성 큼 (하루 {atr_pct:.1f}% > 손절상한 {STOP_CAP_PCT:.0f}%) — 수량 축소, 손절 잦을 수 있음")
     rng = t_high - t_low
@@ -1278,7 +1287,7 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
         "ma20": round(ma20) if ma20 else None, "ma60": round(ma60) if ma60 else None,
         "pullback": round(pullback, 1), "vwap": vwap, "bullish_today": bullish_today, "bull_streak": bull,
         "disparity": round(disparity, 1), "runup20": round(runup20, 1),
-        "chg_excess": round(chg_x, 2), "market_chg": market_chg,
+        "chg_excess": round(chg_x, 2), "market_chg": market_chg, "run3": round(run3, 1),
         "atr_pct": round(atr_pct, 2) if atr_pct else None, "rets20": daily_returns(hist),
     })
     return finalize_grade(base, GRADE)
@@ -1298,6 +1307,8 @@ def lead_disqualifiers(sc: dict) -> list:
     if cx >= HOT_INTRADAY_CAUTION:
         why.append(f"당일 +{sc['change_rate']:.1f}% (7%↑ 추격)" if cx == (sc.get("change_rate") or 0) else
                    f"당일 +{sc['change_rate']:.1f}% (지수 대비 +{cx:.1f}%p, 7%p↑ 추격)")
+    if (sc.get("run3") or 0) >= RUN3_DISQ:
+        why.append(f"3일 누적 +{sc['run3']:.0f}% (추격)")
     if (sc.get("rate_5d") or 0) >= 20:
         why.append(f"5일 +{sc['rate_5d']:.0f}% 과열")
     if (sc.get("bull_streak") or 0) >= 4:
@@ -2219,6 +2230,48 @@ def summarize_reviews(rows: list) -> list:
     return lines
 
 
+def track_record(xlsx) -> Optional[dict]:
+    """[매매일지]의 자동 채점 결과 집계 — 이 프로그램 추천이 실제로 어땠는지. 화면에 항상 띄우기 위함.
+    반환 {"n","win","loss","exp","lead_n","lead_exp","pending","text","ok"} / 기록 없으면 None."""
+    try:
+        wb = openpyxl.load_workbook(xlsx, data_only=True, read_only=True)
+        if LOG_SHEET not in wb.sheetnames:
+            return None
+        idx = {h: i for i, h in enumerate(LOG_HEADERS)}
+        done, pending = [], 0
+        for i, row in enumerate(wb[LOG_SHEET].iter_rows(values_only=True)):
+            if i == 0 or not row or len(row) <= idx["자동손익률(%)"] or not row[idx["코드"]]:
+                continue
+            res, pnl = row[idx["자동결과"]], to_float(row[idx["자동손익률(%)"]])
+            if res in ("익절", "손절", "기간만료") and pnl is not None:
+                done.append({"grade": str(row[idx["등급"]] or ""), "result": res, "pnl": pnl})
+            else:
+                pending += 1
+    except Exception:
+        return None
+    if not done and not pending:
+        return None
+    n = len(done)
+    out = {"n": n, "pending": pending, "win": sum(r["result"] == "익절" for r in done),
+           "loss": sum(r["result"] == "손절" for r in done), "exp": None, "lead_n": 0, "lead_exp": None}
+    if n:
+        out["exp"] = round(sum(r["pnl"] for r in done) / n - TOTAL_FRICTION_PCT, 2)
+        lead = [r for r in done if "선도" in r["grade"]]
+        out["lead_n"] = len(lead)
+        if lead:
+            out["lead_exp"] = round(sum(r["pnl"] for r in lead) / len(lead) - TOTAL_FRICTION_PCT, 2)
+    out["ok"] = bool(n >= MIN_REVIEW_N and out["exp"] is not None and out["exp"] > 0)
+    if n == 0:
+        out["text"] = f"📊 추천 성적: 확정 0건 (채점 대기 {pending}건) — 검증 안 됨. 실매수 근거로 쓰지 말 것"
+    else:
+        lead_s = f" · 선도매수 {out['lead_n']}건 {out['lead_exp']:+.1f}%" if out["lead_n"] else ""
+        verdict = ("기대값 마이너스 — 실매수 근거로 쓰지 말 것" if out["exp"] <= 0 else
+                   (f"표본 {MIN_REVIEW_N}건 미만 — 아직 검증 안 됨" if n < MIN_REVIEW_N else "플러스지만 참고용"))
+        out["text"] = (f"📊 추천 성적(자동 채점 {n}건): 익절 {out['win']} · 손절 {out['loss']} · "
+                       f"거래당 {out['exp']:+.1f}%{lead_s} — {verdict}")
+    return out
+
+
 def run_review(xlsx: Path):
     init_feeds()
     try:
@@ -2505,14 +2558,26 @@ def selftest() -> int:
                                          inv, False, 150, [], 1.2, 5.4), GRADE)
     sc_c = finalize_grade(calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
                                          inv, False, 150, [], 1.2, -2.0), GRADE)
-    check(f"J 당일 +9%: 지수 정보 없음/지수 -2% → 추격 탈락, 지수 +5.4% → 초과 {sc_b.get('chg_excess')}%p라 탈락 아님",
-          any("추격" in w for w in sc_a["lead_block"]) and any("추격" in w for w in sc_c["lead_block"])
-          and not any("추격" in w for w in sc_b["lead_block"]) and sc_b["bd"]["⑥과열페널티"] > sc_a["bd"]["⑥과열페널티"])
+    if MARKET_CREDIT_CAP > 0:
+        check(f"J 당일 +9%: 지수 정보 없음/지수 -2% → 추격 탈락, 지수 +5.4% → 초과 {sc_b.get('chg_excess')}%p라 탈락 아님",
+              any("7%" in w for w in sc_a["lead_block"]) and any("7%" in w for w in sc_c["lead_block"])
+              and not any("7%" in w for w in sc_b["lead_block"]) and sc_b["bd"]["⑥과열페널티"] > sc_a["bd"]["⑥과열페널티"])
+    else:
+        check("J 지수 차감 꺼짐(0): 당일 +9%는 지수가 올라도 추격 탈락",
+              all(any("7%" in w for w in x["lead_block"]) for x in (sc_a, sc_b, sc_c)))
     sc_d = calc_score_v15(hist, dict(good, price=15500, change_rate=15.7, today_high=15550, vwap=15000), inv, False, 150, [], 1.2, 5.4)
     check("J 지수가 올라도 당일 +15% 차단은 원래 값 그대로", any("추격 금지" in b for b in sc_d["blocks"]))
-    check("J 지수 +9% 날도 빼주는 폭은 5%p까지",
+    check(f"J 지수 차감 폭은 MARKET_CREDIT_CAP({MARKET_CREDIT_CAP})까지",
           calc_score_v15(hist, dict(good, price=14600, change_rate=8.96, today_high=14650, vwap=14200),
-                         inv, False, 150, [], 1.2, 9.0)["chg_excess"] == 3.96)
+                         inv, False, 150, [], 1.2, 9.0)["chg_excess"] == round(8.96 - MARKET_CREDIT_CAP, 2))
+    # 12/1 대한해운형: 3일 연속 상승(+4.3% → +3.5% → 당일 +5.4%) 뒤 당일 고점권
+    up3 = [10000 + i * 30 for i in range(67)] + [12050, 12570, 13010]
+    h3 = _mk_hist(up3, vol=800_000)
+    r3 = dict(good, price=13710, change_rate=5.38, today_open=13100, today_high=13780, today_low=13080,
+              prev_close=13010, vwap=13450)
+    sc = finalize_grade(calc_score_v15(h3, r3, inv, True, 140, [], 1.2, 2.9), GRADE)
+    check(f"J 3일 누적 +{sc.get('run3')}% 뒤 당일 +5.4% → 선도·대기 불가: {sc['grade']} {sc.get('lead_block')}",
+          sc["grade"] not in ("🚀선도매수", "⬆매수대기") and any("3일 누적" in w for w in sc.get("lead_block") or []))
 
     # K. v17.1 야간선물: 마스터 파싱(근월물 우선·스프레드/미니/옵션 제외) · 하락 부호 보정
     fm = "1|101W03|KR4101W30002|F 202703|0|0|2|2001|KOSPI200\n1|101VC|KR4101VC0005|F 202612|0|0|1|2001|KOSPI200\n" \
