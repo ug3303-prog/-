@@ -24,6 +24,10 @@
        · 선도매수 정원 = 보유 종목 수 × 2 (점수 상위만)
        · 레짐을 시장 전체 상승/하락 종목 수로 판정 (스캔 대상은 거래 상위라 상승 쪽으로 편향)
 
+  v18  2026-12 매매일지 43건(익절 9/손절 30, 80점↑ 20건 중 익절 3) → 점수 재설계
+       · 눌림형 점수(rescore_v18): 추세 + 고점에서 쉰 자리 + 오늘 반등 확인. 거래량 급증·고점 근처 가점 폐기
+       · [검증로그]: 차단 안 된 후보 전부를 v15·v18 점수와 함께 기록 → 5거래일 뒤 결과로 점수 상·하위 비교
+       · 성적 줄은 점수 버전별로 따로 집계 (v18은 0건부터 다시)
   v17  2026-11 매매일지 32건 복기 반영 (플러스 5건 / 90점↑ 1/10 / 11:30 이후 0/8)
        · 급등 말기 차단: 20일선 이격 20%↑ · 20일 저점 대비 +40%↑ / 이격 12%↑는 감점 + 진입 등급 불가
        · 하루 변동폭(ATR)이 손절 상한보다 큰 종목은 진입 등급 불가 (손절이 잡음에 걸림)
@@ -151,6 +155,9 @@ STOP_CAP_PCT       = DEFAULT_STOP_PCT   # 손절 상한(%) — GUI가 덮어씀.
 MARKET_CREDIT_CAP  = 0.0
 RUN3_DISQ          = 10.0   # v17.8: 최근 3거래일(오늘 포함) 누적 +10%↑ 이면 진입 등급 불가 — 이미 오른 뒤의 추격
 MIN_REVIEW_N       = 20     # 자동 채점 확정 건수가 이보다 적으면 '검증 안 됨'으로 표시
+SCORE_VERSION      = "v18"  # 점수 설계 버전 — 매매일지·검증로그에 같이 적어 성적을 버전별로 따로 본다
+LEAD_MIN_VOL_V18   = 1.0    # v18(눌림형): 진입 등급의 거래량 조건 — 평균 이상이면 됨 (1.5배 '급증' 요구는 추격형 조건이었다)
+VAL_MIN_N          = 30     # 검증로그: 5일 결과가 이만큼 쌓이기 전에는 점수대 비교를 내지 않는다
 ATR_HARD_MULT      = 2.0    # v17.5: ATR이 손절상한의 2배(기본 10%)를 넘을 때만 진입 불가. 그 사이는 수량 축소로 대응
 CORR_LIMIT         = 0.70   # 포트폴리오 내 20일 일간수익률 상관 상한 (같은 테마 중복 방지)
 PROG_BIG_EOK       = 5.0    # 프로그램 '대량' 기준: 순매수 금액 5억원 (주식 수 기준은 주가에 따라 왜곡)
@@ -1289,16 +1296,81 @@ def calc_score_v15(daily: list, rt: dict, investor: dict, momentum_mode: bool = 
         "disparity": round(disparity, 1), "runup20": round(runup20, 1),
         "chg_excess": round(chg_x, 2), "market_chg": market_chg, "run3": round(run3, 1),
         "atr_pct": round(atr_pct, 2) if atr_pct else None, "rets20": daily_returns(hist),
+        "pull10": round((price / max([d["high"] for d in hist[:10]] + [t_high]) - 1) * 100, 1),   # 10일 고점(오늘 포함) 대비
+        "vol_dry": round(sum(vols[:3]) / 3 / avg_vol, 2),          # 최근 3일 평균 거래량 / 20일 평균 — 눌림 때 거래량이 말랐나
+        "above_vwap": price >= vwap, "above_prev": price > prev_close,
+        "score_ver": "v15",
     })
     return finalize_grade(base, GRADE)
+
+
+# ══════════════════════════════════════════════════════════════════
+# v18: 눌림형 점수 (2026-12-23 재설계)
+# ══════════════════════════════════════════════════════════════════
+# 매매일지 43건: 익절 9 / 손절 30. 80점↑ 20건 중 익절 3건 — v15 점수는 '거래량 급증 + 고점 근처'에
+# 점수를 몰아줘서 이미 오른 종목일수록 높게 나왔다(추격). v18은 반대로 본다:
+#   A 추세가 살아 있고(25)  B 고점에서 쉬어 20일선 근처로 내려왔고(30)
+#   C 오늘 되돌아서는 게 보이고(20)  D 쉬는 동안 거래량이 줄었다 오늘 평균 이상(10)  E 수급(15)  F 섹터(5)
+# 차단 게이트·과열 페널티·등급 불가 사유는 v15 그대로 쓴다. 모멘텀 모드(상단 돌파 가점)는 쓰지 않는다.
+# ※ 이 배점도 백테스트가 아니라 설계 가설이다. [검증로그]에 v15·v18 점수를 같이 쌓아 실제 5일 결과로 비교한다.
+def rescore_v18(sc: dict) -> dict:
+    bd0 = sc.get("bd") or {}
+    if not bd0 or sc.get("score_ver") == SCORE_VERSION:
+        return sc
+    old_sig = sc["signals"]
+    signals, warnings = [], list(sc["warnings"])
+    disp, pull = sc.get("disparity") or 0.0, sc.get("pull10") or 0.0
+    chg, va = sc.get("change_rate") or 0.0, sc.get("vol_accel") or 0.0
+
+    a = {20: 25, 14: 18, 8: 10}.get(bd0.get("③추세", 0), 0)
+    signals += [x for x in old_sig if x.startswith("정배열") or x.startswith("20일선 위")]
+
+    if   -2 <= disp <= 5:  b1 = 15; signals.append(f"20일선 근처 (이격 {disp:+.0f}%)")
+    elif  5 <  disp <= 8:  b1 = 10
+    elif  8 <  disp <= 12: b1 = 4
+    else:                  b1 = 0
+    if   -12 <= pull <= -3: b2 = 15; signals.append(f"10일 고점 대비 {pull:.0f}% 눌림")
+    elif  -3 <  pull <= -1: b2 = 7
+    elif pull < -12:        b2 = 0; warnings.append(f"10일 고점 대비 {pull:.0f}% — 눌림 아닌 하락")
+    else:                   b2 = 0; warnings.append("10일 고점 부근 — 눌림 없음 (추격 자리)")
+
+    bull, up, av = sc.get("bullish_today"), sc.get("above_prev"), sc.get("above_vwap")
+    if bull and up and av:  c = 20; signals.append("오늘 양봉 + 전일 종가·VWAP 위 (반등 확인)")
+    elif bull and av:       c = 10
+    elif bull:              c = 4
+    else:                   c = 0; warnings.append("오늘 반등 미확인")
+    if chg > 4 and c > 8:
+        c = 8; warnings.append(f"당일 +{chg:.1f}% — 반등이 이미 많이 진행")
+
+    d = 0
+    if (sc.get("vol_dry") or 9) <= 0.8:
+        d += 5; signals.append(f"쉬는 동안 거래량 감소 (20일 평균의 {sc['vol_dry']*100:.0f}%)")
+    if 1.0 <= va <= 2.5: d += 5
+    elif va > 2.5 and chg <= 4: d += 3
+
+    e = max(-9, min(15, round(bd0.get("⑤수급", 0) * 0.75)))
+    signals += [x for x in old_sig if x.startswith(("프로그램", "외국인", "기관", "체결강도", "섹터 동반"))]
+    bd = {"A추세": a, "B눌림위치": b1 + b2, "C반등확인": c, "D거래량": d, "E수급": e,
+          "F섹터": bd0.get("⑦섹터", 0), "G과열페널티": bd0.get("⑥과열페널티", 0)}
+    sc.update({"total_old": sc["total"], "bd_old": bd0, "bd": bd, "signals": signals, "warnings": warnings,
+               "total": round(max(-10, min(100, sum(bd.values()))), 1),
+               "score_ver": SCORE_VERSION, "min_vol": LEAD_MIN_VOL_V18})
+    return finalize_grade(sc, GRADE)
+
+
+def calc_score(daily, rt, investor, momentum_mode=False, strength=None, filings=None,
+               sector_avg=None, market_chg=None) -> dict:
+    """현행 점수(v18). momentum_mode는 받기만 하고 쓰지 않는다 — 상단 돌파 가점이 추격의 원인이었다."""
+    return rescore_v18(calc_score_v15(daily, rt, investor, False, strength, filings, sector_avg, market_chg))
 
 
 def lead_disqualifiers(sc: dict) -> list:
     """v16.1: 점수가 높아도 '선도매수'가 될 수 없는 사유. 페널티는 점수를 깎을 뿐 아니라 등급 상한이 된다.
     (10/2 실전 스캔: 극도과열·당일 +10%·체결강도 69인 종목까지 선도매수로 떠서 28개가 됨)"""
     why = []
-    if not sc.get("vol_accel", 0) >= 1.5:
-        why.append("거래량 1.5배 미만")
+    mv = sc.get("min_vol", 1.5)
+    if not sc.get("vol_accel", 0) >= mv:
+        why.append(f"거래량 {mv:g}배 미만")
     if not sc.get("bullish_today"):
         why.append("오늘 음봉")
     if any("VWAP" in w for w in sc["warnings"]):
@@ -1643,7 +1715,8 @@ LOG_HEADERS = ["실행일자","실행시각","종목명","코드","섹터","등�
                "추천가","수량","투입금액","손절가","목표가",
                "실제진입","진입가","청산일시","청산가",
                "실현손익액","실현손익률(%)","결과","메모",
-               "자동결과","자동손익률(%)","최대상승(%)","최대하락(%)"]   # v15: --review 가 채움
+               "자동결과","자동손익률(%)","최대상승(%)","최대하락(%)",   # v15: --review 가 채움
+               "점수버전"]                                              # v18: 빈 칸 = 이전 점수(v15~v17)
 
 
 def _ensure_log_header(ws):
@@ -1689,7 +1762,7 @@ def append_trade_log(wb, rows: list, now_dt: datetime) -> int:
             continue
         vals = [today_str, time_str, r["name"], r["code"], r["sector"], r["grade"], r["score"],
                 r["price"], r["shares"], r["invested"], r["stop_price"], r["target_price"],
-                "", "", "", "", "", "", "", "", "", "", "", ""]
+                "", "", "", "", "", "", "", "", "", "", "", "", r.get("score_ver") or SCORE_VERSION]
         for col, v in enumerate(vals, start=1):
             c = ws.cell(next_row, col, v)
             c.fill = F_YELL; c.font = DATA_FONT; c.alignment = ALIGN_C
@@ -1698,6 +1771,62 @@ def append_trade_log(wb, rows: list, now_dt: datetime) -> int:
         logged_today.add(r["code"])
 
     return appended
+
+
+# ── v18: 검증로그 — 추천된 종목만이 아니라 '차단되지 않은 후보 전부'를 하루 한 번 기록 ──
+# 매매일지는 주 1~2건이라 점수가 맞는지 가리는 데 몇 달이 걸린다. 후보 전부(하루 10개 안팎)를 v15·v18 점수와
+# 함께 적어 두고 5거래일 뒤 결과를 붙이면, 몇 주면 '점수 높은 쪽이 실제로 더 올랐나'를 볼 수 있다.
+VAL_SHEET   = "검증로그"
+VAL_HEADERS = ["실행일자","실행시각","종목명","코드","섹터","등급","점수","옛점수","추천가","손절가","목표가",
+               "당일%","거래량배","이격%","10일고점대비%","3일%","ATR%",
+               "자동결과","자동손익률(%)","최대상승(%)","최대하락(%)","5일수익률(%)","점수버전"]
+
+
+def append_validation_log(wb, results: list, now_dt: datetime) -> int:
+    if market_status() != "OPEN":
+        return 0
+    ws = wb[VAL_SHEET] if VAL_SHEET in wb.sheetnames else wb.create_sheet(VAL_SHEET)
+    for col, label in enumerate(VAL_HEADERS, start=1):
+        if ws.cell(1, col).value != label:
+            c = ws.cell(1, col, label); c.fill = F_NAVY; c.font = HDR_FONT; c.alignment = ALIGN_C
+    day, tm = now_dt.strftime("%Y-%m-%d"), now_dt.strftime("%H:%M")
+    seen = {str(ws.cell(r, 4).value) for r in range(2, ws.max_row + 1) if ws.cell(r, 1).value == day}
+    n, row = 0, ws.max_row + 1
+    for r in results:
+        if r.get("blocks") or r.get("grade") in ("⛔차단", "⬇제외") or str(r["code"]) in seen:
+            continue
+        if not r.get("price") or not r.get("stop") or not r.get("target"):
+            continue
+        vals = [day, tm, r["name"], r["code"], r.get("sector"), r["grade"], r["score"], r.get("score_old"),
+                r["price"], r["stop"], r["target"], r.get("change_rate"), r.get("vol_accel"), r.get("disparity"),
+                r.get("pull10"), r.get("run3"), r.get("atr_pct"), "", "", "", "", "", r.get("score_ver") or SCORE_VERSION]
+        for col, v in enumerate(vals, start=1):
+            c = ws.cell(row, col, v); c.font = DATA_FONT; c.alignment = ALIGN_C
+        row += 1; n += 1; seen.add(str(r["code"]))
+    return n
+
+
+def validation_report(rows: list) -> list:
+    """rows: [{"score","score_old","ret5","result"}] → 5일 결과가 나온 것만, 점수 상·중·하 3등분 비교."""
+    rows = [r for r in rows if isinstance(r.get("ret5"), (int, float)) and isinstance(r.get("score"), (int, float))]
+    if len(rows) < VAL_MIN_N:
+        return [f"  검증로그: 5일 결과 {len(rows)}건 / {VAL_MIN_N}건 — 아직 비교 불가 (스캔을 매일 돌리면 2~3주면 참)"]
+    lines = [f"  검증로그 {len(rows)}건 — 점수 상·중·하 3등분의 5거래일 뒤 수익률 (점수가 맞다면 상위가 높아야 함)"]
+    for key, label in (("score", f"새 점수({SCORE_VERSION})"), ("score_old", "옛 점수(v15)")):
+        rs = sorted([r for r in rows if isinstance(r.get(key), (int, float))], key=lambda r: -r[key])
+        if len(rs) < VAL_MIN_N:
+            continue
+        k = len(rs) // 3
+        avg = {}
+        for nm, g in (("상위", rs[:k]), ("중위", rs[k:len(rs) - k]), ("하위", rs[len(rs) - k:])):
+            avg[nm] = sum(r["ret5"] for r in g) / len(g)
+            win = sum(r.get("result") == "익절" for r in g); loss = sum(r.get("result") == "손절" for r in g)
+            lines.append(f"    {label} {nm} {len(g):3}건 (점수 {g[-1][key]:.0f}~{g[0][key]:.0f}) | "
+                         f"5일 평균 {avg[nm]:+.2f}% | 익절 {win} · 손절 {loss}")
+        gap = avg["상위"] - avg["하위"]
+        lines.append(f"    → {label} 상위−하위 {gap:+.2f}%p — " +
+                     ("상위가 낫다 (계속 지켜볼 것)" if gap > 1 else ("차이 없음" if gap >= -1 else "거꾸로다 — 이 점수는 쓰면 안 됨")))
+    return lines
 
 
 def print_trade_report(xlsx: Path):
@@ -1911,7 +2040,7 @@ def run_update(xlsx: Path, verbose: bool = True,
     scored = []
     for row in collected:
         daily_row, name, code6, hist, rt, inv, fil = row
-        sc = calc_score_v15(hist, rt, inv, False, None, fil, sec_avg.get(sector_map.get(code6, "기타")))
+        sc = calc_score(hist, rt, inv, False, None, fil, sec_avg.get(sector_map.get(code6, "기타")))
         scored.append((daily_row, name, code6, hist, rt, sc))
 
     # ── 레짐 판정 (v12~v14 유지) ─────────────────────────────────────
@@ -1937,7 +2066,7 @@ def run_update(xlsx: Path, verbose: bool = True,
         strength = None
         if mst == "OPEN" and not sc0["blocks"] and sc0["total"] >= th["관심"] - 10:
             strength = _safe(fetch_strength, code6, None)
-        sc = calc_score_v15(hist, rt, inv, momentum_on, strength, fil, sa)
+        sc = calc_score(hist, rt, inv, momentum_on, strength, fil, sa)
         sc = finalize_grade(sc, th)
 
         # 일봉입력 시트 (D0 = 오늘 진행봉)
@@ -1963,7 +2092,8 @@ def run_update(xlsx: Path, verbose: bool = True,
             "today_low": rt.get("today_low"), "lead_block": sc.get("lead_block", []),
             "plan": trade_plan(rt["price"], hist, stop_pct, rt.get("today_low")),
             "rets20": sc.get("rets20"), "disparity": sc.get("disparity"), "atr_pct": sc.get("atr_pct"),
-            "supply_score": (sc.get("bd") or {}).get("⑤수급"),
+            "supply_score": (sc.get("bd") or {}).get("E수급", (sc.get("bd") or {}).get("⑤수급")),
+            "score_old": sc.get("total_old"), "score_ver": sc.get("score_ver"),
             "bd": sc.get("bd"),
             "sector": sector_map.get(code6, ""),
         })
@@ -2238,19 +2368,29 @@ def track_record(xlsx) -> Optional[dict]:
         if LOG_SHEET not in wb.sheetnames:
             return None
         idx = {h: i for i, h in enumerate(LOG_HEADERS)}
-        done, pending = [], 0
+        done, pending, old = [], 0, []
         for i, row in enumerate(wb[LOG_SHEET].iter_rows(values_only=True)):
             if i == 0 or not row or len(row) <= idx["자동손익률(%)"] or not row[idx["코드"]]:
                 continue
             res, pnl = row[idx["자동결과"]], to_float(row[idx["자동손익률(%)"]])
+            ver = row[idx["점수버전"]] if len(row) > idx["점수버전"] else None
+            if ver != SCORE_VERSION:                     # 이전 점수로 나온 추천 — 따로 센다
+                if res in ("익절", "손절", "기간만료") and pnl is not None:
+                    old.append({"result": res, "pnl": pnl})
+                continue
             if res in ("익절", "손절", "기간만료") and pnl is not None:
                 done.append({"grade": str(row[idx["등급"]] or ""), "result": res, "pnl": pnl})
             else:
                 pending += 1
     except Exception:
         return None
-    if not done and not pending:
+    if not done and not pending and not old:
         return None
+    old_s = ""
+    if old:
+        oe = sum(r["pnl"] for r in old) / len(old) - TOTAL_FRICTION_PCT
+        old_s = (f"  |  이전 점수 {len(old)}건: 익절 {sum(r['result'] == '익절' for r in old)} · "
+                 f"손절 {sum(r['result'] == '손절' for r in old)} · 거래당 {oe:+.1f}%")
     n = len(done)
     out = {"n": n, "pending": pending, "win": sum(r["result"] == "익절" for r in done),
            "loss": sum(r["result"] == "손절" for r in done), "exp": None, "lead_n": 0, "lead_exp": None}
@@ -2262,14 +2402,59 @@ def track_record(xlsx) -> Optional[dict]:
             out["lead_exp"] = round(sum(r["pnl"] for r in lead) / len(lead) - TOTAL_FRICTION_PCT, 2)
     out["ok"] = bool(n >= MIN_REVIEW_N and out["exp"] is not None and out["exp"] > 0)
     if n == 0:
-        out["text"] = f"📊 추천 성적: 확정 0건 (채점 대기 {pending}건) — 검증 안 됨. 실매수 근거로 쓰지 말 것"
+        out["text"] = (f"📊 새 점수({SCORE_VERSION}) 성적: 확정 0건 (채점 대기 {pending}건) — 검증 안 됨. "
+                       f"실매수 근거로 쓰지 말 것{old_s}")
     else:
         lead_s = f" · 선도매수 {out['lead_n']}건 {out['lead_exp']:+.1f}%" if out["lead_n"] else ""
         verdict = ("기대값 마이너스 — 실매수 근거로 쓰지 말 것" if out["exp"] <= 0 else
                    (f"표본 {MIN_REVIEW_N}건 미만 — 아직 검증 안 됨" if n < MIN_REVIEW_N else "플러스지만 참고용"))
-        out["text"] = (f"📊 추천 성적(자동 채점 {n}건): 익절 {out['win']} · 손절 {out['loss']} · "
-                       f"거래당 {out['exp']:+.1f}%{lead_s} — {verdict}")
+        out["text"] = (f"📊 새 점수({SCORE_VERSION}) 성적(자동 채점 {n}건): 익절 {out['win']} · 손절 {out['loss']} · "
+                       f"거래당 {out['exp']:+.1f}%{lead_s} — {verdict}{old_s}")
     return out
+
+
+def _review_sheet(ws, headers: list, bars_cache: dict) -> list:
+    """매매일지·검증로그 공용 채점. 이미 확정된 행은 다시 조회하지 않는다(검증로그는 행이 많다)."""
+    idx = {h: i + 1 for i, h in enumerate(headers)}
+    rows = []
+    today_s = datetime.now().strftime("%Y%m%d")
+    r5col = idx.get("5일수익률(%)")
+    for r in range(2, ws.max_row + 1):
+        code = ws.cell(r, idx["코드"]).value
+        day = ws.cell(r, idx["실행일자"]).value
+        entry = to_float(ws.cell(r, idx["추천가"]).value)
+        stop = to_float(ws.cell(r, idx["손절가"]).value)
+        tgt = to_float(ws.cell(r, idx["목표가"]).value)
+        if not code or not day or not entry or not stop or not tgt:
+            continue
+        meta = {"grade": ws.cell(r, idx["등급"]).value, "score": ws.cell(r, idx["점수"]).value,
+                "time": ws.cell(r, idx["실행시각"]).value,
+                "score_old": ws.cell(r, idx["옛점수"]).value if "옛점수" in idx else None}
+        res0 = ws.cell(r, idx["자동결과"]).value
+        if res0 in ("익절", "손절", "기간만료") and (not r5col or ws.cell(r, r5col).value not in (None, "")):
+            rows.append({**meta, "result": res0, "pnl": to_float(ws.cell(r, idx["자동손익률(%)"]).value),
+                         "ret5": to_float(ws.cell(r, r5col).value) if r5col else None})
+            continue
+        code6 = norm_code(code)
+        if code6 not in bars_cache:
+            try:
+                bars_cache[code6] = sorted(fetch_daily(code6) or [], key=lambda x: x["date"])
+            except KISError:
+                bars_cache[code6] = []
+        d = str(day)[:10].replace("-", "")
+        after = [b for b in bars_cache[code6] if b["date"] > d and b["date"] < today_s]
+        day_bar = next((b for b in bars_cache[code6] if b["date"] == d and d < today_s), None)
+        j = judge_trade(entry, stop, tgt, after, day_close=day_bar["close"] if day_bar else None)
+        ws.cell(r, idx["자동결과"], j["result"])
+        ws.cell(r, idx["자동손익률(%)"], j["pnl"])
+        ws.cell(r, idx["최대상승(%)"], j["mfe"])
+        ws.cell(r, idx["최대하락(%)"], j["mae"])
+        ret5 = None
+        if r5col and len(after) >= REVIEW_HORIZON:
+            ret5 = round((after[REVIEW_HORIZON - 1]["close"] / entry - 1) * 100, 2)   # 손절·목표와 무관한 단순 5일 수익률
+            ws.cell(r, r5col, ret5)
+        rows.append({**meta, **j, "ret5": ret5})
+    return rows
 
 
 def run_review(xlsx: Path):
@@ -2282,33 +2467,9 @@ def run_review(xlsx: Path):
         print(f"[!] [{LOG_SHEET}] 시트가 없습니다. 스캔을 며칠 돌려 추천 기록부터 쌓으세요."); return
     ws = wb[LOG_SHEET]
     _ensure_log_header(ws)
-    idx = {h: i + 1 for i, h in enumerate(LOG_HEADERS)}
-    bars_cache, rows = {}, []
-    for r in range(2, ws.max_row + 1):
-        code = ws.cell(r, idx["코드"]).value
-        day = ws.cell(r, idx["실행일자"]).value
-        entry = to_float(ws.cell(r, idx["추천가"]).value)
-        stop = to_float(ws.cell(r, idx["손절가"]).value)
-        tgt = to_float(ws.cell(r, idx["목표가"]).value)
-        if not code or not day or not entry or not stop or not tgt:
-            continue
-        code6 = norm_code(code)
-        if code6 not in bars_cache:
-            try:
-                bars_cache[code6] = sorted(fetch_daily(code6) or [], key=lambda x: x["date"])
-            except KISError:
-                bars_cache[code6] = []
-        d = str(day)[:10].replace("-", "")
-        today_s = datetime.now().strftime("%Y%m%d")
-        after = [b for b in bars_cache[code6] if b["date"] > d and b["date"] < today_s]
-        day_bar = next((b for b in bars_cache[code6] if b["date"] == d and d < today_s), None)
-        j = judge_trade(entry, stop, tgt, after, day_close=day_bar["close"] if day_bar else None)
-        ws.cell(r, idx["자동결과"], j["result"])
-        ws.cell(r, idx["자동손익률(%)"], j["pnl"])
-        ws.cell(r, idx["최대상승(%)"], j["mfe"])
-        ws.cell(r, idx["최대하락(%)"], j["mae"])
-        rows.append({"grade": ws.cell(r, idx["등급"]).value, "score": ws.cell(r, idx["점수"]).value,
-                     "time": ws.cell(r, idx["실행시각"]).value, **j})
+    bars_cache = {}
+    rows = _review_sheet(ws, LOG_HEADERS, bars_cache)
+    vrows = _review_sheet(wb[VAL_SHEET], VAL_HEADERS, bars_cache) if VAL_SHEET in wb.sheetnames else []
     try:
         wb.save(xlsx)
     except PermissionError:
@@ -2317,6 +2478,8 @@ def run_review(xlsx: Path):
     for line in summarize_reviews(rows):
         print(line)
     print("  ※ 20건 이상 쌓여야 의미 있음. 기대값이 마이너스인 등급·점수대·시간대는 매수 중단.")
+    for line in validation_report(vrows):
+        print(line)
     print(f"  상세는 [{LOG_SHEET}] 시트의 자동결과·자동손익률 칸.\n")
 
 
@@ -2596,6 +2759,52 @@ def selftest() -> int:
                               "prdy_vrss_sign": "5", "hts_kor_isnm": "F 202612"})
     check(f"K 하락 부호(5)인데 양수로 온 값 → 음수 보정: {fq['diff']} {fq['rate']}", fq["diff"] == -6.10 and fq["rate"] == -1.18)
     check("K 가격 0(야간 미지원 응답) → 값 없음 처리", parse_futures_quote({"futs_prpr": "0"}) is None)
+
+    # L. v18 눌림형 점수 · 검증로그 · 버전별 성적
+    frac = expected_volume_fraction(elapsed_market_minutes())
+    invL = {"inst_net": 5, "inst_3d": 10, "fore_3d": 10}
+    up = [8000 + i * 60 for i in range(60)]                       # 꾸준한 상승 (11,540까지)
+    pb = _mk_hist(up + [11400, 11200, 11000, 10900], vol=800_000)   # 고점에서 4일 쉼
+    for i in range(3): pb[i]["volume"] = 500_000                   # 쉬는 동안 거래량 감소
+    rt_pb = dict(price=11050, change_rate=1.38, today_volume=int(800_000 * frac * 1.3), today_open=10920,
+                 today_high=11080, today_low=10880, prev_close=10900, vwap=10990, _mcap=5000,
+                 _pgtr_ntby=30000, _frgn_ntby=10000, stat_code="55", warn_code="00")
+    a = finalize_grade(calc_score(pb, rt_pb, invL, True, 125, [], 1.2), GRADE)
+    ch = _mk_hist(up + [11700, 11900, 12100, 12300], vol=800_000)   # 쉬지 않고 계속 오른 종목
+    rt_ch = dict(price=12850, change_rate=4.47, today_volume=int(800_000 * frac * 2.6), today_open=12350,
+                 today_high=12880, today_low=12330, prev_close=12300, vwap=12600, _mcap=5000,
+                 _pgtr_ntby=30000, _frgn_ntby=10000, stat_code="55", warn_code="00")
+    b = finalize_grade(calc_score(ch, rt_ch, invL, True, 125, [], 1.2), GRADE)
+    check(f"L 눌림 후 반등 {a['total']}점({a['grade']}) > 고점 추격 {b['total']}점({b['grade']}) — 옛 점수는 {a['total_old']} vs {b['total_old']}",
+          a["total"] > b["total"] + 15 and a["grade"] in ("🚀선도매수", "⬆매수대기") and b["grade"] not in ("🚀선도매수", "⬆매수대기"))
+    check(f"L 점수 구성이 v18 항목: {list(a['bd'])}", "B눌림위치" in a["bd"] and a["score_ver"] == "v18" and "①거래량가속" in a["bd_old"])
+    check("L 추격 종목 경고에 '눌림 없음'", any("눌림 없음" in w for w in b["warnings"]))
+    c = finalize_grade(calc_score(pb, dict(rt_pb, price=10850, change_rate=-0.46, today_high=10950, today_low=10800, vwap=10900), invL, False, 125, [], 1.2), GRADE)
+    check(f"L 눌림 자리여도 오늘 음봉이면 진입 등급 아님: {c['total']}점 {c['grade']}", c["grade"] not in ("🚀선도매수", "⬆매수대기"))
+    check("L 차단 게이트는 그대로 (악재공시 → 차단)", calc_score(pb, rt_pb, invL, False, 125, ["20260923 유상증자결정"], 1.2)["grade"] == "⛔차단")
+    check("L 다시 채점해도 값이 안 바뀜", rescore_v18(dict(a))["total"] == a["total"])
+
+    vr = [{"score": 80 - i, "score_old": 40 + i, "ret5": 3.0 - i * 0.2, "result": "익절" if i < 10 else "손절"} for i in range(30)]
+    rep_l = validation_report(vr)
+    check("L 검증 리포트: 새 점수 상위가 낫고 옛 점수는 거꾸로", any("새 점수" in x and "상위가 낫다" in x for x in rep_l)
+          and any("옛 점수" in x and "거꾸로" in x for x in rep_l))
+    check("L 검증 리포트: 30건 미만이면 비교 안 함", "비교 불가" in validation_report(vr[:29])[0])
+
+    import tempfile
+    wbt = openpyxl.Workbook()
+    res_l = [{"name": "가", "code": "000001", "sector": "화학", "grade": "👀관심", "score": 50, "score_old": 70, "price": 1000,
+              "stop": 950, "target": 1100, "blocks": []},
+             {"name": "나", "code": "000002", "grade": "⛔차단", "score": 0, "price": 1000, "stop": 950, "target": 1100, "blocks": ["x"]}]
+    n1 = append_validation_log(wbt, res_l, _now()); n2 = append_validation_log(wbt, res_l, _now())
+    check(f"L 검증로그: 차단 종목 제외, 같은 날 중복 없음 ({n1}, {n2})", (n1, n2) == (1, 0) and wbt[VAL_SHEET].cell(2, 8).value == 70)
+    wsl = wbt.create_sheet(LOG_SHEET); _ensure_log_header(wsl)
+    ia, ip, iv = LOG_HEADERS.index("자동결과") + 1, LOG_HEADERS.index("자동손익률(%)") + 1, LOG_HEADERS.index("점수버전") + 1
+    for r_, (res_, pnl_, ver_) in enumerate([("손절", -5, None), ("손절", -5, None), ("익절", 10, None), ("익절", 10, "v18")], start=2):
+        wsl.cell(r_, 4, "000001"); wsl.cell(r_, 6, "🚀선도매수"); wsl.cell(r_, ia, res_); wsl.cell(r_, ip, pnl_); wsl.cell(r_, iv, ver_)
+    tp = Path(tempfile.mkdtemp()) / "t.xlsx"; wbt.save(tp)
+    tr = track_record(tp)
+    check(f"L 성적은 버전별: 새 점수 {tr['n']}건, 20건 미만이라 ok={tr['ok']} / 문구에 이전 3건",
+          tr["n"] == 1 and tr["ok"] is False and "이전 점수 3건" in tr["text"] and "v18" in tr["text"])
 
     _NOW_OVERRIDE = None
     print(f"\n  자체 테스트 {'통과' if fails == 0 else f'실패 {fails}건'}")

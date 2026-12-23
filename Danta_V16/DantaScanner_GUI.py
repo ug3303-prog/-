@@ -95,7 +95,7 @@ def fmt_f(v, n=1):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("단타 스캐너 v17 — KIS 실시간")
+        self.title("단타 스캐너 v18 — KIS 실시간")
         self.geometry("1500x900")
         self.minsize(1100, 700)
         self.option_add("*Font", FONT)
@@ -127,7 +127,7 @@ class App(tk.Tk):
         self.after(100, self._poll)
         self.after(1000, self._tick_clock)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.log("단타 스캐너 v17 준비 완료. KIS 키를 넣고 [키 저장] → [연결 점검] → [▶ 스캔 시작] 순서로 쓰면 돼.\n"
+        self.log("단타 스캐너 v18 준비 완료. KIS 키를 넣고 [키 저장] → [연결 점검] → [▶ 스캔 시작] 순서로 쓰면 돼.\n"
                  "스캔 대상은 KIS 종목 마스터(코스피·코스닥 전 종목)에서 조건으로 자동 수집해.\n")
 
     # ─────────────────────────── UI 구성 ───────────────────────────
@@ -378,7 +378,7 @@ class App(tk.Tk):
                 sec.setdefault(st["sector"], []).append(rt.get("change_rate") or 0)
             sec_avg = {k: sum(v) / len(v) for k, v in sec.items() if len(v) >= 2}
 
-            pre = [D.calc_score_v15(h, rt, inv, False, None, fil, sec_avg.get(st["sector"]))
+            pre = [D.calc_score(h, rt, inv, False, None, fil, sec_avg.get(st["sector"]))
                    for st, h, rt, inv, fil in collected]
             regime = D.assess_regime_market([(None, sc) for sc in pre], mst)
             mgate = D.assess_market_gate()
@@ -396,8 +396,8 @@ class App(tk.Tk):
                 if mst == "OPEN" and not sc0["blocks"] and sc0["total"] >= th["관심"] - 10 and not self.stop_event.is_set():
                     strength = D._safe(D.fetch_strength, st["code"], None)
                 mk_chg = (mgate.get("day_chg") or {}).get(st.get("market"))      # 종목이 속한 시장의 지수 등락률
-                sc = D.finalize_grade(D.calc_score_v15(h, rt, inv, momentum, strength, fil,
-                                                       sec_avg.get(st["sector"]), mk_chg), th)
+                sc = D.finalize_grade(D.calc_score(h, rt, inv, momentum, strength, fil,
+                                                   sec_avg.get(st["sector"]), mk_chg), th)
                 price = rt["price"]
                 plan = D.trade_plan(price, h, p["stop"], rt.get("today_low"))
                 results.append({
@@ -410,7 +410,9 @@ class App(tk.Tk):
                     "gap_rate": sc.get("gap_rate"), "range_pos": sc.get("range_pos"),
                     "prog_net": sc.get("prog_net"), "fore_net": sc.get("fore_net"), "inst_net": sc.get("inst_net"),
                     "ma20": sc.get("ma20"), "ma60": sc.get("ma60"), "pullback": sc.get("pullback"),
-                    "supply_score": sc.get("bd", {}).get("⑤수급"),
+                    "supply_score": sc.get("bd", {}).get("E수급"),
+                    "score_old": sc.get("total_old"), "score_ver": sc.get("score_ver"),
+                    "pull10": sc.get("pull10"), "run3": sc.get("run3"),
                     "action": "", "lead_block": sc.get("lead_block", []),
                     "rets20": sc.get("rets20"), "disparity": sc.get("disparity"),
                 })
@@ -439,7 +441,7 @@ class App(tk.Tk):
             if th["선도매수"] != D.GRADE["선도매수"]:
                 q.put(("log", "  (장이 나빠 선도·대기 기준만 올림 — 관심은 관찰용이라 기준 고정)\n"))
             if momentum:
-                q.put(("log", "  🚀 모멘텀 모드 ON (상승장: 상단 돌파·주도주 우선)\n"))
+                q.put(("log", "  (상승장이지만 모멘텀 가점은 쓰지 않음 — v18은 눌림 자리만 점수)\n"))
             q.put(("result", (results, portfolio, regime, t_label)))
 
             if p and self.v_excel.get():
@@ -512,8 +514,10 @@ class App(tk.Tk):
             if portfolio:
                 D.write_recommendation_sheet(wb, portfolio, p["capital"], p["stop"], p["profit"], now_str)
                 n = D.append_trade_log(wb, portfolio, datetime.now())
+            nv = D.append_validation_log(wb, results, datetime.now())     # 후보 전부(하루 1회) — 점수 검증용
             wb.save(xlsx)
-            self.q.put(("log", f"  엑셀 기록 완료 ({Path(xlsx).name}){f' — 매매일지 신규 {n}건' if n else ''}\n"))
+            self.q.put(("log", f"  엑셀 기록 완료 ({Path(xlsx).name}){f' — 매매일지 신규 {n}건' if n else ''}"
+                               f"{f' · 검증로그 {nv}건' if nv else ''}\n"))
         except PermissionError:
             self.q.put(("log", "  ✗ 엑셀이 열려 있어 기록 못 함 — 엑셀을 닫고 다시 스캔해줘.\n"))
         except Exception as e:
