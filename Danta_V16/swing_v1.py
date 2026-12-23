@@ -64,6 +64,11 @@ HOT_LEAD_CAUTION   = 6.0     # 당일 +6%↑ → 선도매수 자격만 박탈(�
 DROP_5D_BLOCK      = -15.0   # 5일 -15%↓ → 급락, 스윙 진입 부적합
 DROP_FROMHI_BLOCK  = -25.0   # 20일 고점 대비 -25%↓ → 악재성 하락
 
+SCORE_VERSION = "swing1.2"   # 검증로그에 같이 적는 점수 버전 — 배점을 바꾸면 이 값도 바꿔 성적을 따로 본다
+REVIEW_DAYS   = 10           # 스윙 채점 기간(거래일) — 추천 뒤 손절·목표 중 뭐가 먼저였나, 10일 뒤 수익률
+RECORD_XLSX   = SCRIPT_DIR / "대장주스윙_기록.xlsx"
+VAL_HEADERS   = [("10일수익률(%)" if h == "5일수익률(%)" else h) for h in D.VAL_HEADERS]   # 단타와 같은 틀
+_review_day   = None
 MIN_BARS = 130               # 최소 확정 일봉(120일선 계산에 필요)
 MA200_MIN = 200              # 200일선은 이만큼 있을 때만 사용, 없으면 120일선으로 대체
 
@@ -442,8 +447,17 @@ def run_scan(p, log=print, progress=None, should_stop=None, write_excel=True):
 
     if write_excel:
         try:
-            write_sheets(SCRIPT_DIR / "대장주스윙_기록.xlsx", results, portfolio, regime, p)
-            log("  엑셀 기록: 대장주스윙_기록.xlsx\n")
+            nv = write_sheets(RECORD_XLSX, results, portfolio, regime, p)
+            log(f"  엑셀 기록: 대장주스윙_기록.xlsx{f' · 검증로그 {nv}건' if nv else ''}\n")
+            global _review_day
+            if _review_day != datetime.now().date():        # 하루 한 번: 지난 후보를 일봉으로 자동 채점
+                _review_day = datetime.now().date()
+                try:
+                    for line in review_validation(RECORD_XLSX):
+                        log(line + "\n")
+                except Exception as e:
+                    log(f"  (자동 채점 건너뜀: {e})\n")
+            regime["track"] = track_record(RECORD_XLSX)
         except PermissionError:
             log("  ✗ 엑셀이 열려 있어 기록 못 함 — 닫고 다시 스캔해줘.\n")
         except Exception as e:
@@ -484,6 +498,61 @@ def _sheet(wb, name, idx=None):
         ws.delete_rows(1, ws.max_row)
         return ws
     return wb.create_sheet(name, idx) if idx is not None else wb.create_sheet(name)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 검증로그 · 자동 채점 (단타 스캐너 v18과 같은 틀)
+# 스윙 점수도 실제 결과로 검증된 적이 없다. 차단 안 된 후보 전부를 하루 한 번 적어 두고
+# REVIEW_DAYS 거래일 뒤 결과를 붙여, 점수 높은 쪽이 실제로 더 올랐는지 본다.
+def _val_rows(results):
+    out = []
+    for r in results:
+        disp = round((r["price"] / r["ma20"] - 1) * 100, 1) if r.get("ma20") else None
+        out.append({**r, "vol_accel": r.get("vol_ratio"), "pull10": r.get("pullback"), "disparity": disp})
+    return out
+
+
+def review_validation(path):
+    """[검증로그]를 KIS 일봉으로 채점해 저장하고, 점수대 비교 문장을 돌려준다."""
+    wb = openpyxl.load_workbook(path)
+    if D.VAL_SHEET not in wb.sheetnames:
+        return []
+    rows = D._review_sheet(wb[D.VAL_SHEET], VAL_HEADERS, {}, REVIEW_DAYS)
+    wb.save(path)
+    return D.validation_report(rows, REVIEW_DAYS, f"스윙 점수({SCORE_VERSION})")
+
+
+def track_record(path):
+    """[검증로그]에서 '선도매수·매수대기'로 떴던 후보의 확정 성적 — 화면에 항상 띄운다. 기록 없으면 안내 문구."""
+    none = "📊 스윙 추천 성적: 기록 없음 — 검증 안 됨. 실매수 근거로 쓰지 말 것"
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        if D.VAL_SHEET not in wb.sheetnames:
+            return none
+        ix = {h: i for i, h in enumerate(VAL_HEADERS)}
+        done, pending, total = [], 0, 0
+        for i, row in enumerate(wb[D.VAL_SHEET].iter_rows(values_only=True)):
+            if i == 0 or not row or len(row) <= ix["자동손익률(%)"] or not row[ix["코드"]]:
+                continue
+            total += 1
+            if not any(g in str(row[ix["등급"]] or "") for g in ("선도매수", "매수대기")):
+                continue
+            res, pnl = row[ix["자동결과"]], D.to_float(row[ix["자동손익률(%)"]])
+            if res in ("익절", "손절", "기간만료") and pnl is not None:
+                done.append((res, pnl))
+            else:
+                pending += 1
+    except Exception:
+        return none
+    if not done:
+        return (f"📊 스윙 추천 성적: 확정 0건 (채점 대기 {pending}건 · 검증로그 {total}건) — 검증 안 됨. "
+                f"실매수 근거로 쓰지 말 것")
+    n = len(done)
+    exp = sum(pnl for _, pnl in done) / n - D.TOTAL_FRICTION_PCT
+    verdict = ("기대값 마이너스 — 실매수 근거로 쓰지 말 것" if exp <= 0 else
+               (f"표본 {D.MIN_REVIEW_N}건 미만 — 아직 검증 안 됨" if n < D.MIN_REVIEW_N else "플러스지만 참고용"))
+    return (f"📊 스윙 추천 성적(선도·대기 {n}건, {REVIEW_DAYS}일 채점): 익절 {sum(r == '익절' for r, _ in done)} · "
+            f"손절 {sum(r == '손절' for r, _ in done)} · 거래당 {exp:+.1f}% — {verdict}")
 
 
 def write_sheets(path, results, portfolio, regime, p):
@@ -554,7 +623,9 @@ def write_sheets(path, results, portfolio, regime, p):
     for c, w in enumerate([16, 9, 12, 11, 6, 9, 7, 11, 14, 14, 7, 7, 7, 10, 10], 1):
         ws.column_dimensions[chr(64 + c)].width = w
 
+    nv = D.append_validation_log(wb, _val_rows(results), datetime.now(), VAL_HEADERS, SCORE_VERSION)
     wb.save(path)
+    return nv
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -628,7 +699,38 @@ def selftest():
     print(f"\n  장기 하락추세(칼날): {sc2['total']}점 {sc2['grade']}")
     print(f"    차단사유: {sc2['blocks']}")
     assert sc2["grade"] == "⛔차단", "하락 칼날인데 차단이 안 됨 — 로직 점검 필요"
-    print("\n[셀프테스트 통과] ✅ 상승추세 눌림목=후보, 하락칼날=차단")
+
+    # 검증로그 · 성적 줄
+    import tempfile
+    D._NOW_OVERRIDE = datetime(2026, 9, 24, 10, 30)
+    tp = Path(tempfile.mkdtemp()) / "s.xlsx"
+    res = [{"name": "가", "code": "000001", "sector": "화학", "grade": "🚀선도매수", "score": 70, "price": 10000,
+            "stop": 9500, "target": 11000, "blocks": [], "ma20": 9800, "vol_ratio": 1.2, "pullback": -4.0},
+           {"name": "나", "code": "000002", "sector": "금속", "grade": "⛔차단", "score": 0, "price": 1000,
+            "stop": 950, "target": 1100, "blocks": ["x"]}]
+    wb = openpyxl.Workbook()
+    n1 = D.append_validation_log(wb, _val_rows(res), datetime(2026, 9, 10, 10, 30), VAL_HEADERS, SCORE_VERSION)
+    n2 = D.append_validation_log(wb, _val_rows(res), datetime(2026, 9, 10, 11, 30), VAL_HEADERS, SCORE_VERSION)
+    wb.save(tp); D._NOW_OVERRIDE = None
+    assert (n1, n2) == (1, 0), "검증로그 기록 수가 다름"
+    assert "확정 0건" in track_record(tp) and "기록 없음" in track_record(tp.parent / "none.xlsx")
+    bars = [{"date": f"202609{d:02d}", "open": 10000, "high": 10100 + 100 * i, "low": 9900, "close": 10000 + 90 * i,
+             "volume": 1} for i, d in enumerate(range(10, 24))]
+    real = D.fetch_daily
+    D.fetch_daily = lambda c: list(reversed(bars))
+    try:
+        rep = review_validation(tp)
+    finally:
+        D.fetch_daily = real
+    ws = openpyxl.load_workbook(tp)[D.VAL_SHEET]
+    got = {h: ws.cell(2, i + 1).value for i, h in enumerate(VAL_HEADERS)}
+    print(f"\n  검증로그 채점: {got['자동결과']} {got['자동손익률(%)']}% / 10일수익률 {got['10일수익률(%)']}% / 버전 {got['점수버전']}")
+    assert got["자동결과"] == "익절" and got["10일수익률(%)"] == 9.0 and got["점수버전"] == SCORE_VERSION and got["이격%"] == 2.0
+    assert "비교 불가" in rep[0]
+    tr = track_record(tp)
+    print("  " + tr)
+    assert "선도·대기 1건" in tr and "표본 20건 미만" in tr
+    print("\n[셀프테스트 통과] ✅ 상승추세 눌림목=후보, 하락칼날=차단, 검증로그 채점")
 
 
 def main():

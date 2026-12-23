@@ -1782,11 +1782,13 @@ VAL_HEADERS = ["실행일자","실행시각","종목명","코드","섹터","등�
                "자동결과","자동손익률(%)","최대상승(%)","최대하락(%)","5일수익률(%)","점수버전"]
 
 
-def append_validation_log(wb, results: list, now_dt: datetime) -> int:
+def append_validation_log(wb, results: list, now_dt: datetime, headers: list = None, ver: str = None) -> int:
+    """headers·ver: 스윙 스캐너가 같은 틀(열 순서 동일, 수익률 열 이름만 다름)로 쓸 때 넘긴다."""
     if market_status() != "OPEN":
         return 0
+    headers, ver = headers or VAL_HEADERS, ver or SCORE_VERSION
     ws = wb[VAL_SHEET] if VAL_SHEET in wb.sheetnames else wb.create_sheet(VAL_SHEET)
-    for col, label in enumerate(VAL_HEADERS, start=1):
+    for col, label in enumerate(headers, start=1):
         if ws.cell(1, col).value != label:
             c = ws.cell(1, col, label); c.fill = F_NAVY; c.font = HDR_FONT; c.alignment = ALIGN_C
     day, tm = now_dt.strftime("%Y-%m-%d"), now_dt.strftime("%H:%M")
@@ -1799,20 +1801,20 @@ def append_validation_log(wb, results: list, now_dt: datetime) -> int:
             continue
         vals = [day, tm, r["name"], r["code"], r.get("sector"), r["grade"], r["score"], r.get("score_old"),
                 r["price"], r["stop"], r["target"], r.get("change_rate"), r.get("vol_accel"), r.get("disparity"),
-                r.get("pull10"), r.get("run3"), r.get("atr_pct"), "", "", "", "", "", r.get("score_ver") or SCORE_VERSION]
+                r.get("pull10"), r.get("run3"), r.get("atr_pct"), "", "", "", "", "", r.get("score_ver") or ver]
         for col, v in enumerate(vals, start=1):
             c = ws.cell(row, col, v); c.font = DATA_FONT; c.alignment = ALIGN_C
         row += 1; n += 1; seen.add(str(r["code"]))
     return n
 
 
-def validation_report(rows: list) -> list:
-    """rows: [{"score","score_old","ret5","result"}] → 5일 결과가 나온 것만, 점수 상·중·하 3등분 비교."""
+def validation_report(rows: list, days: int = REVIEW_HORIZON, label: str = None) -> list:
+    """rows: [{"score","score_old","ret5","result"}] → N일 결과가 나온 것만, 점수 상·중·하 3등분 비교."""
     rows = [r for r in rows if isinstance(r.get("ret5"), (int, float)) and isinstance(r.get("score"), (int, float))]
     if len(rows) < VAL_MIN_N:
-        return [f"  검증로그: 5일 결과 {len(rows)}건 / {VAL_MIN_N}건 — 아직 비교 불가 (스캔을 매일 돌리면 2~3주면 참)"]
-    lines = [f"  검증로그 {len(rows)}건 — 점수 상·중·하 3등분의 5거래일 뒤 수익률 (점수가 맞다면 상위가 높아야 함)"]
-    for key, label in (("score", f"새 점수({SCORE_VERSION})"), ("score_old", "옛 점수(v15)")):
+        return [f"  검증로그: {days}일 결과 {len(rows)}건 / {VAL_MIN_N}건 — 아직 비교 불가 (장중 스캔을 매일 돌리면 몇 주면 참)"]
+    lines = [f"  검증로그 {len(rows)}건 — 점수 상·중·하 3등분의 {days}거래일 뒤 수익률 (점수가 맞다면 상위가 높아야 함)"]
+    for key, label in (("score", label or f"새 점수({SCORE_VERSION})"), ("score_old", "옛 점수(v15)")):
         rs = sorted([r for r in rows if isinstance(r.get(key), (int, float))], key=lambda r: -r[key])
         if len(rs) < VAL_MIN_N:
             continue
@@ -1822,7 +1824,7 @@ def validation_report(rows: list) -> list:
             avg[nm] = sum(r["ret5"] for r in g) / len(g)
             win = sum(r.get("result") == "익절" for r in g); loss = sum(r.get("result") == "손절" for r in g)
             lines.append(f"    {label} {nm} {len(g):3}건 (점수 {g[-1][key]:.0f}~{g[0][key]:.0f}) | "
-                         f"5일 평균 {avg[nm]:+.2f}% | 익절 {win} · 손절 {loss}")
+                         f"{days}일 평균 {avg[nm]:+.2f}% | 익절 {win} · 손절 {loss}")
         gap = avg["상위"] - avg["하위"]
         lines.append(f"    → {label} 상위−하위 {gap:+.2f}%p — " +
                      ("상위가 낫다 (계속 지켜볼 것)" if gap > 1 else ("차이 없음" if gap >= -1 else "거꾸로다 — 이 점수는 쓰면 안 됨")))
@@ -2413,12 +2415,12 @@ def track_record(xlsx) -> Optional[dict]:
     return out
 
 
-def _review_sheet(ws, headers: list, bars_cache: dict) -> list:
+def _review_sheet(ws, headers: list, bars_cache: dict, horizon: int = REVIEW_HORIZON) -> list:
     """매매일지·검증로그 공용 채점. 이미 확정된 행은 다시 조회하지 않는다(검증로그는 행이 많다)."""
     idx = {h: i + 1 for i, h in enumerate(headers)}
     rows = []
     today_s = datetime.now().strftime("%Y%m%d")
-    r5col = idx.get("5일수익률(%)")
+    r5col = next((i for h, i in idx.items() if h.endswith("일수익률(%)")), None)
     for r in range(2, ws.max_row + 1):
         code = ws.cell(r, idx["코드"]).value
         day = ws.cell(r, idx["실행일자"]).value
@@ -2444,14 +2446,14 @@ def _review_sheet(ws, headers: list, bars_cache: dict) -> list:
         d = str(day)[:10].replace("-", "")
         after = [b for b in bars_cache[code6] if b["date"] > d and b["date"] < today_s]
         day_bar = next((b for b in bars_cache[code6] if b["date"] == d and d < today_s), None)
-        j = judge_trade(entry, stop, tgt, after, day_close=day_bar["close"] if day_bar else None)
+        j = judge_trade(entry, stop, tgt, after, horizon, day_close=day_bar["close"] if day_bar else None)
         ws.cell(r, idx["자동결과"], j["result"])
         ws.cell(r, idx["자동손익률(%)"], j["pnl"])
         ws.cell(r, idx["최대상승(%)"], j["mfe"])
         ws.cell(r, idx["최대하락(%)"], j["mae"])
         ret5 = None
-        if r5col and len(after) >= REVIEW_HORIZON:
-            ret5 = round((after[REVIEW_HORIZON - 1]["close"] / entry - 1) * 100, 2)   # 손절·목표와 무관한 단순 5일 수익률
+        if r5col and len(after) >= horizon:
+            ret5 = round((after[horizon - 1]["close"] / entry - 1) * 100, 2)   # 손절·목표와 무관한 단순 5일 수익률
             ws.cell(r, r5col, ret5)
         rows.append({**meta, **j, "ret5": ret5})
     return rows

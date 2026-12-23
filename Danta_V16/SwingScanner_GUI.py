@@ -189,6 +189,9 @@ class App(tk.Tk):
         self.v_regime = tk.StringVar(value="지수 게이트: -")
         ttk.Label(g, textvariable=self.v_clock, font=FONT_B).pack(side="left")
         ttk.Label(g, textvariable=self.v_regime, font=FONT_B, foreground="#1B3A5C").pack(side="left", padx=20)
+        # 지난 후보가 실제로 어땠는지 — 항상 화면에 (단타 스캐너와 같은 원칙)
+        self.v_track = tk.StringVar(value=S.track_record(S.RECORD_XLSX))
+        tk.Label(self, textvariable=self.v_track, font=FONT_B, fg="#B00020", anchor="w").pack(fill="x", padx=8)
 
     def _make_tree(self, parent, cols):
         frame = ttk.Frame(parent)
@@ -409,6 +412,8 @@ class App(tk.Tk):
         self.nb.tab(2, text=f"⛔ 차단 종목 ({n_b})")
         gate = (regime.get("gate") or {}).get("desc", "")
         self.v_regime.set(f"지수 게이트: {regime.get('label', '-')}   |   {gate}")
+        if regime.get("track"):
+            self.v_track.set(regime["track"])
         self.v_status.set(f"완료 {datetime.now():%H:%M} — 후보 {n_c} · 선도 {lead} · 차단 {n_b}")
         if portfolio:
             tot = sum(r["invested"] for r in portfolio)
